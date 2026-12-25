@@ -1,6 +1,6 @@
 /*
-  Full-band radio LW / MW / SW / FM + VHF / UHF two-way radio receiver
-  Si4732-A10 + SA818-V + SA818-U + ESP32 DevKit V1 + SSD1306 OLED
+  Full-band radio LW / MW / SW / FM + VHF / UHF two-way radio (receive and transmit)
+  Si4732-A10 + SA818 or DRA818, V and U + ESP32 DevKit V1 + SSD1306 OLED
   Board in Arduino IDE: "DOIT ESP32 DEVKIT V1" (esp32 by Espressif Systems)
   Libraries (Arduino Library Manager):  "PU2CLR SI4735"  and  "SSD1306Ascii"
 
@@ -8,8 +8,13 @@
   BAND          : next band       BW            : AM filter bandwidth, squelch on VHF / UHF
   SEEK- / SEEK+ : find the previous / next station, scan on VHF / UHF (any key stops)
 
-  VHF / UHF is receive only. PTT is held high on the board and this program never drives it.
-  Only one or none of the two SA818 modules may be fitted: its band then shows "not fitted".
+  PTT           : hold to talk on VHF / UHF, only inside TX_RANGE below
+  BW held 1 s   : transmit power, L = 0.5 W, H = 1 W (always L after switching on)
+
+  Set TX_RANGE to the frequencies of YOUR licence. Never transmit without an antenna.
+  The PTT button is wired in series with the module's PTT line: letting go always ends the
+  transmission, whatever this program does.
+  A missing module is no problem: its band then shows "not fitted".
 */
 #include <Wire.h>
 #include <EEPROM.h>
@@ -17,9 +22,9 @@
 #include <SSD1306Ascii.h>
 #include <SSD1306AsciiWire.h>
 
-// GPIO numbers, printed as D25, D33 ... on the board (17 is printed as TX2)
+// GPIO numbers, printed as D25, D33 ... on the board (16 and 17 are printed as RX2 and TX2)
 const uint8_t ENC_A = 25, ENC_B = 33, ENC_SW = 32;
-const uint8_t BTN_BAND = 23, BTN_BW = 18, BTN_DN = 17, BTN_UP = 4;
+const uint8_t BTN_BAND = 23, BTN_BW = 18, BTN_DN = 5, BTN_UP = 4, BTN_PTT = 12;
 const uint8_t PIN_SDA = 21, PIN_SCL = 22;
 const uint8_t RADIO_RST = 19;
 const uint8_t OLED_ADDR = 0x3C;
@@ -27,7 +32,14 @@ const uint8_t OLED_ADDR = 0x3C;
 const uint8_t W_TX = 13, W_MUTE = 14;            // W_MUTE high = VHF / UHF sound off
 const uint8_t V_PD = 27, V_RX = 35, V_SQ = 39;   // 39 is printed as VN
 const uint8_t U_PD = 26, U_RX = 34, U_SQ = 36;   // 36 is printed as VP
+const uint8_t V_HL = 16, U_HL = 17;              // open drain: low = 0.5 W, released = 1 W
+const uint8_t TX_EN = 2;                         // high lets the PTT button key the module; the blue LED shows it
 const uint8_t W_VOLUME = 6;                      // 1..8, loudness against the other bands
+
+// ---- transmit limits: edit these to match your licence ----
+// 10 Hz units. Default: the 2 m and 70 cm amateur segments 144-146 and 430-440 MHz.
+const uint32_t TX_RANGE[][2] = { { 14400000, 14600000 }, { 43000000, 44000000 } };
+const uint32_t TX_LIMIT = 60000;                 // longest single transmission, ms
 
 enum Mode : uint8_t { AM, FM, VHF, UHF };
 struct Band {
@@ -72,6 +84,8 @@ volatile int8_t encTicks = 0;
 portMUX_TYPE encLock = portMUX_INITIALIZER_UNLOCKED;
 uint8_t band = 0, bw = 0, squelch = 2;    // squelch 0 = always open
 bool walkieOk = false;                    // the SA818 of this band answered
+bool walkieTuned = false;                 // and it accepted the frequency on the display
+bool highPower = false;
 int walkieRssi = 0;
 bool dirty = false;
 uint32_t changedAt = 0, drawnAt = 0;
@@ -141,13 +155,14 @@ int walkieAsk(const char *cmd, const char *expect, uint16_t wait) {
 }
 
 bool walkieSet() {
-  // The transmit frequency is a required field; nothing is ever transmitted.
+  // simplex: the same frequency for transmit and receive, no CTCSS tone
   char f[12], cmd[56];
   uint32_t u = (bands[band].freq + 5) / 10;      // 100 Hz units, 4 decimals
   snprintf(f, sizeof(f), "%lu.%04lu", (unsigned long)(u / 10000), (unsigned long)(u % 10000));
   // 1 = 25 kHz channel, the only width that every SA818 / DRA818 version accepts
   snprintf(cmd, sizeof(cmd), "AT+DMOSETGROUP=1,%s,%s,0000,%u,0000", f, f, squelch);
-  return walkieAsk(cmd, "+DMOSETGROUP", 600) == 0;
+  walkieTuned = walkieAsk(cmd, "+DMOSETGROUP", 600) == 0;
+  return walkieTuned;
 }
 
 bool walkieOpen() {                              // SQ goes low while a signal is heard
@@ -155,6 +170,8 @@ bool walkieOpen() {                              // SQ goes low while a signal i
 }
 
 void walkieOff() {
+  digitalWrite(TX_EN, LOW);
+  walkieTuned = false;
   digitalWrite(W_MUTE, HIGH);
   digitalWrite(V_PD, LOW);
   digitalWrite(U_PD, LOW);
@@ -174,6 +191,14 @@ bool walkieOn() {
   snprintf(cmd, sizeof(cmd), "AT+DMOSETVOLUME=%u", W_VOLUME);
   walkieAsk(cmd, "+DMOSETVOLUME", 500);
   walkieAsk("AT+SETFILTER=0,0,0", "+DMOSETFILTER", 500);
+  if (!v) {                                      // SA818-U reaches 480 MHz, DRA818U only 470
+    Band &b = bands[band];
+    uint32_t f = b.freq;
+    b.freq = 47500000;
+    b.hi = walkieSet() ? 48000000 : 47000000;
+    b.freq = f > b.hi ? b.hi : f;
+    printFreq(b.freq);
+  }
   return walkieSet();
 }
 // --------------------------------------------------------------------------
@@ -221,6 +246,7 @@ void drawAll() {
     oled.print(W_STEP_NAME[bands[band].step]);
     oled.print(F(" SQ"));
     oled.print(squelch);
+    oled.print(highPower ? F(" H") : F(" L"));
   } else {
     bool fm = bands[band].mode == FM;
     oled.print(fm ? F("   step ") : F("  AM step "));
@@ -236,7 +262,7 @@ void drawWalkie() {
   oled.setFont(System5x7);
   oled.setCursor(0, 6);
   if (!walkieOk) {
-    oled.print(F("SA818 not fitted"));
+    oled.print(F("Module not fitted"));
     oled.clearToEOL();
     oled.setCursor(0, 7);
     oled.clearToEOL();
@@ -251,6 +277,52 @@ void drawWalkie() {
   oled.setCursor(0, 7);
   for (uint8_t i = 0; i < walkieRssi / 7 && i < 20; i++) oled.print('|');
   oled.clearToEOL();
+}
+
+void message(const char *t) {
+  oled.setFont(System5x7);
+  oled.setCursor(0, 6);
+  oled.print(t);
+  oled.clearToEOL();
+  oled.setCursor(0, 7);
+  oled.clearToEOL();
+}
+
+bool txAllowed() {
+  if (!isWalkie() || !walkieOk || !walkieTuned) return false;
+  for (const auto &t : TX_RANGE) if (bands[band].freq >= t[0] && bands[band].freq <= t[1]) return true;
+  return false;
+}
+
+bool pttDown() {                                 // released only after 30 ms without contact
+  for (uint8_t i = 0; i < 6; i++) { if (!digitalRead(BTN_PTT)) return true; delay(5); }
+  return false;
+}
+
+void transmit() {
+  digitalWrite(W_MUTE, HIGH);
+  if (!txAllowed()) {
+    message(walkieOk ? "TX OFF on this freq" : "Module not fitted");
+    while (pttDown()) delay(10);
+    return;
+  }
+  digitalWrite(bands[band].mode == VHF ? V_HL : U_HL, highPower ? HIGH : LOW);
+  message("TRANSMIT");
+  digitalWrite(TX_EN, HIGH);
+  uint32_t t0 = millis(), shown = 0;
+  while (pttDown() && millis() - t0 < TX_LIMIT) {
+    delay(5);
+    if ((millis() - t0) / 1000 == shown) continue;
+    shown++;
+    oled.setCursor(66, 6);
+    oled.print((TX_LIMIT / 1000) - shown);
+    oled.print(F(" s "));
+  }
+  digitalWrite(TX_EN, LOW);
+  if (pttDown()) {
+    message("TIME OUT: let go PTT");
+    while (pttDown()) delay(10);
+  }
 }
 
 void drawSignal() {
@@ -313,7 +385,7 @@ void tune(int8_t n) {
 }
 
 bool anyKey() {
-  return !digitalRead(ENC_SW) || !digitalRead(BTN_BAND) || !digitalRead(BTN_BW) || !digitalRead(BTN_DN) || !digitalRead(BTN_UP);
+  return !digitalRead(ENC_SW) || !digitalRead(BTN_BAND) || !digitalRead(BTN_BW) || !digitalRead(BTN_DN) || !digitalRead(BTN_UP) || !digitalRead(BTN_PTT);
 }
 
 // Steps through the band until the squelch opens. Any key stops it.
@@ -377,16 +449,22 @@ void load() {
 }
 
 void setup() {
+  digitalWrite(TX_EN, LOW);            // first of all: no transmitting
+  pinMode(TX_EN, OUTPUT);
   // Wi-Fi and Bluetooth are never started and the CPU runs slowly: less noise on AM
   setCpuFrequencyMhz(80);
-  const uint8_t inputs[] = { ENC_A, ENC_B, ENC_SW, BTN_BAND, BTN_BW, BTN_DN, BTN_UP };
+  const uint8_t inputs[] = { ENC_A, ENC_B, ENC_SW, BTN_BAND, BTN_BW, BTN_DN, BTN_UP, BTN_PTT };
   for (uint8_t p : inputs) pinMode(p, INPUT_PULLUP);
   pinMode(V_SQ, INPUT);
   pinMode(U_SQ, INPUT);
   pinMode(W_MUTE, OUTPUT);
   pinMode(V_PD, OUTPUT);
   pinMode(U_PD, OUTPUT);
-  walkieOff();                         // both SA818 asleep
+  digitalWrite(V_HL, LOW);
+  digitalWrite(U_HL, LOW);
+  pinMode(V_HL, OUTPUT_OPEN_DRAIN);
+  pinMode(U_HL, OUTPUT_OPEN_DRAIN);
+  walkieOff();                         // both modules asleep
   EEPROM.begin(4 + 5 * BANDS);         // ESP32 keeps this in flash
   Wire.begin(PIN_SDA, PIN_SCL);
   oled.begin(&Adafruit128x64, OLED_ADDR);
@@ -423,10 +501,14 @@ void loop() {
   // sound of the SA818 passes only while its squelch is open (or always at SQ0)
   digitalWrite(W_MUTE, !(isWalkie() && walkieOk && (squelch == 0 || walkieOpen())));
 
+  if (isWalkie() && !digitalRead(BTN_PTT)) transmit();
+
   bool bwKey = pressed(BTN_BW);
   if (bwKey && isWalkie()) {
-    squelch = (squelch + 1) % 9;
-    if (walkieOk) walkieSet();
+    uint32_t t = millis();
+    while (!digitalRead(BTN_BW) && millis() - t < 1000) delay(5);
+    if (!digitalRead(BTN_BW)) highPower = !highPower;
+    else { squelch = (squelch + 1) % 9; if (walkieOk) walkieSet(); }
     drawAll();
     changed();
   } else if (bwKey && bands[band].mode == AM) {
