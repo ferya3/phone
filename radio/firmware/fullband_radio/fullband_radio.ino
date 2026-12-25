@@ -1,5 +1,6 @@
 /*
-  Full-band radio LW / MW / SW / FM  -  Si4732-A10 + Arduino Nano + SSD1306 OLED
+  Full-band radio LW / MW / SW / FM  -  Si4732-A10 + ESP32 DevKit V1 + SSD1306 OLED
+  Board in Arduino IDE: "DOIT ESP32 DEVKIT V1" (esp32 by Espressif Systems)
   Libraries (Arduino Library Manager):  "PU2CLR SI4735"  and  "SSD1306Ascii"
 
   Encoder turn  : tune            Encoder press : change tuning step
@@ -12,9 +13,11 @@
 #include <SSD1306Ascii.h>
 #include <SSD1306AsciiWire.h>
 
-const uint8_t ENC_A = 2, ENC_B = 3, ENC_SW = 4;
-const uint8_t BTN_BAND = 5, BTN_BW = 6, BTN_DN = 7, BTN_UP = 8;
-const uint8_t RADIO_RST = 12;
+// GPIO numbers, printed as D32, D33 ... on the board
+const uint8_t ENC_A = 32, ENC_B = 33, ENC_SW = 25;
+const uint8_t BTN_BAND = 26, BTN_BW = 27, BTN_DN = 14, BTN_UP = 13;
+const uint8_t PIN_SDA = 21, PIN_SCL = 22;
+const uint8_t RADIO_RST = 19;
 const uint8_t OLED_ADDR = 0x3C;
 
 struct Band {
@@ -52,27 +55,30 @@ const char *const BW_NAME[] = { "6k", "4k", "3k", "2k", "1.8k", "1k" };
 SI4735 radio;
 SSD1306AsciiWire oled;
 volatile int8_t encTicks = 0;
+portMUX_TYPE encLock = portMUX_INITIALIZER_UNLOCKED;
 uint8_t band = 0, bw = 0;
 bool dirty = false;
 uint32_t changedAt = 0, drawnAt = 0;
 
-void encoderISR() {
+void IRAM_ATTR encoderISR() {
   static uint8_t state = 0;
   static int8_t sum = 0;
-  static const int8_t T[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
+  static const DRAM_ATTR int8_t T[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
   uint8_t now = (digitalRead(ENC_A) << 1) | digitalRead(ENC_B);
   state = ((state << 2) | now) & 15;
   sum += T[state];
   if (now == 3) {                      // resting position = one detent
-    if (sum >= 2) encTicks++;
-    if (sum <= -2) encTicks--;
+    portENTER_CRITICAL_ISR(&encLock);
+    if (sum >= 2) encTicks = encTicks + 1;
+    if (sum <= -2) encTicks = encTicks - 1;
+    portEXIT_CRITICAL_ISR(&encLock);
     sum = 0;
   }
 }
 
 bool pressed(uint8_t pin) {
-  static uint16_t held = 0;
-  uint16_t m = 1 << pin;
+  static uint64_t held = 0;
+  uint64_t m = 1ULL << pin;
   if (digitalRead(pin)) { held &= ~m; return false; }
   if (held & m) return false;
   delay(20);
@@ -176,14 +182,15 @@ void seek(uint8_t up) {
 // EEPROM: magic, band, bw, then freq + step for every band
 const uint8_t MAGIC = 0xA7;
 void save() {
-  EEPROM.update(0, MAGIC);
-  EEPROM.update(1, band);
-  EEPROM.update(2, bw);
+  EEPROM.write(0, MAGIC);
+  EEPROM.write(1, band);
+  EEPROM.write(2, bw);
   int a = 3;
   for (uint8_t i = 0; i < BANDS; i++) {
     EEPROM.put(a, bands[i].freq); a += 2;
-    EEPROM.update(a++, bands[i].step);
+    EEPROM.write(a++, bands[i].step);
   }
+  EEPROM.commit();
 }
 void load() {
   if (EEPROM.read(0) != MAGIC) return;
@@ -200,8 +207,12 @@ void load() {
 }
 
 void setup() {
-  for (uint8_t p = ENC_A; p <= BTN_UP; p++) pinMode(p, INPUT_PULLUP);
-  Wire.begin();
+  // Wi-Fi and Bluetooth are never started and the CPU runs slowly: less noise on AM
+  setCpuFrequencyMhz(80);
+  const uint8_t inputs[] = { ENC_A, ENC_B, ENC_SW, BTN_BAND, BTN_BW, BTN_DN, BTN_UP };
+  for (uint8_t p : inputs) pinMode(p, INPUT_PULLUP);
+  EEPROM.begin(3 + 3 * BANDS);         // ESP32 keeps this in flash
+  Wire.begin(PIN_SDA, PIN_SCL);
   oled.begin(&Adafruit128x64, OLED_ADDR);
   oled.setFont(System5x7);
   oled.clear();
@@ -209,7 +220,7 @@ void setup() {
   digitalWrite(RADIO_RST, HIGH);
   if (radio.getDeviceI2CAddress(RADIO_RST) == 0) {
     oled.print(F("Si4732 not found!\nCheck solder, 3.3V,\nSDA, SCL and RST"));
-    while (true) {}
+    while (true) delay(1000);
   }
   load();
   // the crystal oscillator is used by default (XOSCEN_CRYSTAL)
@@ -221,10 +232,10 @@ void setup() {
 }
 
 void loop() {
-  noInterrupts();
+  portENTER_CRITICAL(&encLock);
   int8_t n = encTicks;
   encTicks = 0;
-  interrupts();
+  portEXIT_CRITICAL(&encLock);
   if (n) tune(n);
 
   if (pressed(ENC_SW)) {
@@ -244,5 +255,5 @@ void loop() {
   if (pressed(BTN_UP)) seek(SEEK_UP);
 
   if (millis() - drawnAt > 500) { drawnAt = millis(); drawSignal(); }
-  if (dirty && millis() - changedAt > 5000) { dirty = false; save(); }   // spare the EEPROM
+  if (dirty && millis() - changedAt > 5000) { dirty = false; save(); }   // spare the flash
 }

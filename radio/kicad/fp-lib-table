@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "radio")(type "KiCad")(uri "${KIPRJMOD}/radio.pretty")(options "")(descr "ESP32 DevKit V1"))
+)
