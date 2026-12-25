@@ -11,6 +11,7 @@
 | `gerber.zip` | فایل سفارش برد: دولایه، ۱٫۶ میلی‌متر، مس ۱ اونس |
 | `board_print_1to1.pdf` | چاپ اندازه‌ی واقعی برای امتحان جای قطعات (مقیاس چاپ ۱۰۰٪) |
 | `board_top.png` و `board_bottom.png` | تصویر روی برد و پشت برد |
+| `board_3d.png` | نمای سه‌بعدی برد با قطعات |
 | `firmware/fullband_radio/fullband_radio.ino` | برنامه‌ی آردوینو |
 | `kicad/` | فایل‌های قابل ویرایش در KiCad 7 یا جدیدتر |
 
