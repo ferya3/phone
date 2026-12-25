@@ -13,9 +13,9 @@
 #include <SSD1306Ascii.h>
 #include <SSD1306AsciiWire.h>
 
-// GPIO numbers, printed as D32, D33 ... on the board
-const uint8_t ENC_A = 32, ENC_B = 33, ENC_SW = 25;
-const uint8_t BTN_BAND = 26, BTN_BW = 27, BTN_DN = 14, BTN_UP = 13;
+// GPIO numbers, printed as D25, D33 ... on the board (17 is printed as TX2)
+const uint8_t ENC_A = 25, ENC_B = 33, ENC_SW = 32;
+const uint8_t BTN_BAND = 23, BTN_BW = 18, BTN_DN = 17, BTN_UP = 4;
 const uint8_t PIN_SDA = 21, PIN_SCL = 22;
 const uint8_t RADIO_RST = 19;
 const uint8_t OLED_ADDR = 0x3C;
